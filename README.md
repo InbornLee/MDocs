@@ -10,7 +10,7 @@ MDocs 把散落的 Markdown 变成可协作、可追溯、可被 AI 直接使用
 - **AI 原生**：MCP Streamable HTTP 内置 11 个工具、Resources 与引用提示词，检索结果自带 URL、锚点、行号与版本。
 - **检索优先**：中文 bigram + BM25 倒排索引，可选向量混合排序（RRF）；按标题分块，支持按节精读，而不是把整篇文档塞给模型。
 
-当前版本 **0.1.1**。检索与 AI 能力的评估、路线和取舍见 [docs/AI-KNOWLEDGE-BASE.md](docs/AI-KNOWLEDGE-BASE.md)。
+当前版本 **0.1.2**。检索与 AI 能力的评估、路线和取舍见 [docs/AI-KNOWLEDGE-BASE.md](docs/AI-KNOWLEDGE-BASE.md)。
 
 ---
 
@@ -332,6 +332,11 @@ mdocs-main/
   - front matter 标签 / 描述
   - 版本读取、历史、diff、附件清单
   - MCP 审计、限流、token 有效期、附件访问鉴权
+- **0.1.2**：文档树右键菜单
+  - 目录节点：新增文档 / 新增子目录 / 重命名 / 删除 / 导出 ZIP
+  - 文档节点：查看 / 编辑 / 重命名 / 删除 / 导出 Markdown
+  - 空目录持久化（`project_dirs`），目录改名 / 删除按前缀批量提交
+  - 阅读页左侧文档树与工作台文档树行为一致
 - **待做**：OAuth 2.1 / token scope、附件签名 URL、ANN 索引、内置 `ask` 与知识质量治理
 
 详见 [docs/AI-KNOWLEDGE-BASE.md](docs/AI-KNOWLEDGE-BASE.md)。

@@ -30,6 +30,8 @@ export interface DocListItem {
   version_id: string | null
   updated_at: string
   size_bytes: number
+  /** 改名 / 移动前用过的路径，解析旧链接时回退使用 */
+  aliases: string[]
 }
 
 export interface DocsDto {
@@ -48,6 +50,14 @@ export interface DocContent {
   updated_at: string
   tags: string[]
   description: string | null
+}
+
+/** 文档移动 / 目录改名后附件跟随的结果 */
+export interface AssetMoveReport {
+  moved: number
+  copied: number
+  skipped: number
+  warnings: string[]
 }
 
 export interface SaveResult {

@@ -12,10 +12,10 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::entities::{commit, commit_doc, doc_version, document, link_edge, user};
+use crate::entities::{commit, commit_doc, doc_alias, doc_version, document, link_edge, user};
 use crate::error::{AppError, AppResult};
 use crate::services::{
-    auth::CurrentUser, diff, links, links::LinkUpdate, perm, perm::Role, search, vcs,
+    attach_move, auth::CurrentUser, diff, links, links::LinkUpdate, perm, perm::Role, search, vcs,
 };
 use crate::state::AppState;
 
@@ -64,6 +64,8 @@ struct DocListItem {
     version_id: Option<Uuid>,
     updated_at: DateTime<Utc>,
     size_bytes: i64,
+    /// 改名 / 移动前用过的路径（旧链接和旧书签靠它继续解析）
+    aliases: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -109,6 +111,19 @@ async fn list_docs(
     }
 
     let doc_ids: Vec<Uuid> = alive.iter().map(|(id, _)| *id).collect();
+    let alias_rows = doc_alias::Entity::find()
+        .filter(doc_alias::Column::ProjectId.eq(proj.id))
+        .filter(doc_alias::Column::DocumentId.is_in(doc_ids.clone()))
+        .all(&state.db)
+        .await?;
+    let mut aliases_by_doc: std::collections::HashMap<Uuid, Vec<String>> =
+        std::collections::HashMap::new();
+    for a in alias_rows {
+        aliases_by_doc.entry(a.document_id).or_default().push(a.path);
+    }
+    for paths in aliases_by_doc.values_mut() {
+        paths.sort();
+    }
     let docs = document::Entity::find()
         .filter(document::Column::ProjectId.eq(proj.id))
         .filter(document::Column::Id.is_in(doc_ids))
@@ -146,6 +161,7 @@ async fn list_docs(
                 .map(|s| s.updated_at)
                 .unwrap_or(d.updated_at),
             size_bytes: version_id.and_then(|v| sizes.get(&v).copied()).unwrap_or(0) as i64,
+            aliases: aliases_by_doc.get(&doc_id).cloned().unwrap_or_default(),
         });
     }
     items.sort_by(|a, b| a.path.cmp(&b.path));
@@ -553,6 +569,8 @@ async fn move_doc(
     am.path = Set(new_path.clone());
     am.updated_at = Set(now);
     am.update(&txn).await?;
+    // 旧路径保留为别名：旧链接 / 旧书签仍能解析到这篇文档
+    links::record_alias(&txn, proj.id, doc_id, &old_path).await?;
 
     // relative links resolve against the new location: re-extract this doc's links
     let content = match st.version_id {
@@ -576,8 +594,22 @@ async fn move_doc(
     .await?;
 
     txn.commit().await?;
+
+    // 文档里的相对图片跟着文档目录走；失败不回滚已提交的移动，只告警。
+    let assets = attach_move::after_docs_moved(
+        &state,
+        proj.id,
+        Some(commit.id),
+        &[(doc_id, old_path.clone(), new_path.clone())],
+    )
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "move attachments after document move failed");
+        Default::default()
+    });
+
     Ok(Json(serde_json::json!({
-        "id": doc_id, "path": new_path, "commit_id": commit.id,
+        "id": doc_id, "path": new_path, "commit_id": commit.id, "assets": assets,
     })))
 }
 

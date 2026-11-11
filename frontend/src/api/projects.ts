@@ -1,5 +1,6 @@
 import { api } from './client'
 import type {
+  AssetMoveReport,
   BranchDto,
   DiffDto,
   DocContent,
@@ -81,12 +82,43 @@ export function saveDoc(
 }
 
 export function moveDoc(slug: string, docId: string, body: { new_path: string; branch?: string }) {
-  return api.patch<{ id: string; path: string }>(`/api/projects/${slug}/docs/${docId}`, body)
+  return api.patch<{ id: string; path: string; assets?: AssetMoveReport }>(
+    `/api/projects/${slug}/docs/${docId}`,
+    body,
+  )
 }
 
 export function deleteDoc(slug: string, docId: string, branch?: string) {
   const q = branch ? `?branch=${encodeURIComponent(branch)}` : ''
   return api.del<{ id: string; commit_id: string }>(`/api/projects/${slug}/docs/${docId}${q}`)
+}
+
+// ---------- directories ----------
+
+/** 显式创建 / 保留的目录（含空目录），树渲染时与文档路径合并 */
+export function listDirs(slug: string) {
+  return api.get<string[]>(`/api/projects/${slug}/dirs`)
+}
+
+export function createDir(slug: string, body: { path: string }) {
+  return api.post<{ path: string }>(`/api/projects/${slug}/dirs`, body)
+}
+
+export function renameDir(slug: string, body: { path: string; new_path: string; branch?: string }) {
+  return api.patch<{
+    path: string
+    moved: number
+    commit_id?: string | null
+    assets?: AssetMoveReport
+  }>(`/api/projects/${slug}/dirs`, body)
+}
+
+export function deleteDir(slug: string, params: { path: string; branch?: string }) {
+  const qs = new URLSearchParams({ path: params.path })
+  if (params.branch) qs.set('branch', params.branch)
+  return api.del<{ path: string; deleted: number; commit_id?: string | null }>(
+    `/api/projects/${slug}/dirs?${qs.toString()}`,
+  )
 }
 
 // ---------- link graph ----------

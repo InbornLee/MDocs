@@ -21,6 +21,7 @@ import { useProjectStore, type TreeNode } from '@/stores/project'
 import { ancestorKeysOf } from '@/utils/docTree'
 import DocOutline from '@/components/DocOutline.vue'
 import DocSearchPanel from '@/components/DocSearchPanel.vue'
+import DocTreeMenus from '@/components/DocTreeMenus.vue'
 import { useDocSearch } from '@/composables/useDocSearch'
 import { useDocLinks } from '@/composables/useDocLinks'
 import { createMarkdownIt, encodeDocPath, renderMermaid } from '@/utils/markdown'
@@ -128,6 +129,12 @@ function treeNodeProps({ option }: { option: TreeOption }) {
   const node = option as unknown as TreeNode
   return {
     onClick(e: MouseEvent) {
+      // block-line 模式下 naive-ui 会把 nodeProps 合并到节点行上，同时
+      // handleNodeClick 末尾又回调一次 nodeProps.onClick：同一个事件会进来
+      // 两次，目录展开/收起会互相抵消。在这里去重，只处理第一次。
+      const ev = e as MouseEvent & { __treeClickHandled?: boolean }
+      if (ev.__treeClickHandled) return
+      ev.__treeClickHandled = true
       // 点展开箭头时不跳转，交给 n-tree 自己展开/折叠
       if ((e.target as HTMLElement | null)?.closest('.n-tree-node-switcher')) return
       if (node.isDoc && node.doc) {
@@ -138,6 +145,32 @@ function treeNodeProps({ option }: { option: TreeOption }) {
         expandedKeys.value = [...expandedKeys.value, node.key]
       }
     },
+    onContextmenu(e: MouseEvent) {
+      treeActions.value?.openMenu(e, node)
+    },
+  }
+}
+
+const treeActions = ref<InstanceType<typeof DocTreeMenus> | null>(null)
+
+/** 右键菜单里的操作完成后刷新树；当前文档被删 / 移出分支时回文档列表。 */
+async function onTreeChanged(opts?: { revealDir?: string }) {
+  const before = store.docByPath(docPath.value)
+  await store.loadDocs()
+  if (opts?.revealDir) {
+    // 新建目录后自动展开所有层级，让新节点可见
+    const parts = opts.revealDir.split('/')
+    const keys = parts.map((_, i) => `dir:${parts.slice(0, i + 1).join('/')}`)
+    expandedKeys.value = [...new Set([...expandedKeys.value, ...keys])]
+  }
+  // 当前文档被移动（拖拽 / 目录改名）时跟随到新路径，不要停在旧链接上
+  const same = before ? store.docs.find((d) => d.id === before.id) : undefined
+  if (same && same.path !== docPath.value) {
+    router.push(`/p/${slug.value}/view/${encodeDocPath(same.path)}`)
+    return
+  }
+  if (!store.docByPath(docPath.value)) {
+    router.push(`/p/${slug.value}/tree`)
   }
 }
 
@@ -147,8 +180,17 @@ async function load() {
   loading.value = true
   doc.value = null
   try {
-    const d = store.docByPath(docPath.value)
+    // 旧 URL（文档改名 / 移动前）通过别名跳到当前位置
+    const direct = store.docByPath(docPath.value)
+    const aliasTarget = direct ? null : store.aliasMap[docPath.value]
+    const d = direct ?? (aliasTarget ? store.docByPath(aliasTarget) : undefined)
     if (!d) throw new Error(`文档 ${docPath.value} 不在此分支中`)
+    if (d.path !== docPath.value) {
+      router.replace(
+        `/p/${slug.value}/view/${encodeDocPath(d.path)}${route.hash || ''}`,
+      )
+      return
+    }
     doc.value = await getDocContent(slug.value, d.id, store.branchName)
     // the toolbar is fixed and the body scrolls: start a freshly opened document
     // at the top of that pane. A `#anchor` in the URL is left alone so deep
@@ -257,6 +299,7 @@ const {
 const onBodyClick = useDocLinks({
   docPath: () => docPath.value,
   allPaths: () => store.docs.map((d) => d.path),
+  aliases: () => store.aliasMap,
   buildHref: (path, anchor) =>
     `/p/${slug.value}/view/${encodeDocPath(path)}${anchor ? '#' + anchor : ''}`,
   missingText: (path) => `链接目标 ${path} 不在当前分支中`,
@@ -306,6 +349,10 @@ const onBodyClick = useDocLinks({
           :cancelable="false"
           block-line
           selectable
+          draggable
+          :allow-drop="(info) => treeActions?.allowDrop(info) ?? false"
+          @dragstart="treeActions?.onDragStart"
+          @drop="treeActions?.onDrop"
         />
       </div>
 
@@ -447,6 +494,16 @@ const onBodyClick = useDocLinks({
         </template>
       </DocOutline>
     </aside>
+
+    <!-- 文档树右键菜单与新建 / 重命名 / 删除弹窗（两处树共用） -->
+    <DocTreeMenus
+      ref="treeActions"
+      :slug="slug"
+      :branch="store.branchName"
+      :docs="store.docs"
+      :can-write="store.canWrite"
+      @changed="onTreeChanged"
+    />
   </div>
 </template>
 

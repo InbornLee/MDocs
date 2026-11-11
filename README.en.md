@@ -10,7 +10,7 @@ MDocs turns scattered Markdown into a collaborative, traceable knowledge base th
 - **AI-native**: built-in MCP Streamable HTTP with 11 tools, resources and a citation-oriented prompt. Every hit carries a URL, anchor, line range and version.
 - **Retrieval-first**: Chinese bigram + BM25 inverted index, optional vector hybrid ranking (RRF), heading-aware chunks, and section-level reading instead of dumping whole documents into a model.
 
-Current version: **0.1.1**. Evaluation, roadmap and trade-offs are in [docs/AI-KNOWLEDGE-BASE.md](docs/AI-KNOWLEDGE-BASE.md).
+Current version: **0.1.2**. Evaluation, roadmap and trade-offs are in [docs/AI-KNOWLEDGE-BASE.md](docs/AI-KNOWLEDGE-BASE.md).
 
 ---
 
@@ -333,6 +333,11 @@ All non-public endpoints require `Authorization: Bearer <JWT>`.
   - front-matter tags / description
   - version reading, history, diff, attachment listing
   - MCP audit, rate limiting, token expiry, attachment access control
+- **0.1.2**: document-tree context menu
+  - directory nodes: new document / new subdirectory / rename / delete / export ZIP
+  - document nodes: view / edit / rename / delete / export Markdown
+  - persistent empty directories (`project_dirs`); rename and delete apply to the whole subtree in one commit
+  - identical behaviour in the reader-side tree and the workbench tree
 - **Next**: OAuth 2.1 / token scopes, signed attachment URLs, ANN index, built-in `ask` and knowledge-quality checks
 
 See [docs/AI-KNOWLEDGE-BASE.md](docs/AI-KNOWLEDGE-BASE.md) for details.

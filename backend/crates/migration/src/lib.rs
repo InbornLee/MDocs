@@ -9,6 +9,8 @@ mod m20261018_000001_search_index;
 mod m20261018_000002_chunk_vectors;
 mod m20261018_000003_doc_meta;
 mod m20261019_000001_widen_text_fields;
+mod m20261111_000001_project_dirs;
+mod m20261111_000002_doc_aliases;
 
 pub struct Migrator;
 
@@ -25,6 +27,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261018_000002_chunk_vectors::Migration),
             Box::new(m20261018_000003_doc_meta::Migration),
             Box::new(m20261019_000001_widen_text_fields::Migration),
+            Box::new(m20261111_000001_project_dirs::Migration),
+            Box::new(m20261111_000002_doc_aliases::Migration),
         ]
     }
 }

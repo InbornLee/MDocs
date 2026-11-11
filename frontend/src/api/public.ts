@@ -35,6 +35,8 @@ export interface PublicDocItem {
   title: string
   size_bytes: number
   updated_at: string
+  /** 改名 / 移动前用过的路径，解析旧链接时回退使用 */
+  aliases: string[]
 }
 
 export interface LinkSummary {

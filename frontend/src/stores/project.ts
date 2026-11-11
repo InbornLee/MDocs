@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import type { BranchDto, DocListItem, ProjectDto } from '@/api/types'
-import { getProject, listDocs } from '@/api/projects'
+import { getProject, listDocs, listDirs } from '@/api/projects'
 import { buildDocTree, type DocTreeNode } from '@/utils/docTree'
 
 export type TreeNode = DocTreeNode<DocListItem>
@@ -12,10 +12,19 @@ export const useProjectStore = defineStore('project', () => {
   const commitCount = ref(0)
   const branchName = ref<string>('')
   const docs = ref<DocListItem[]>([])
+  const dirs = ref<string[]>([])
   const docsLoading = ref(false)
 
   const branch = computed(() => branches.value.find((b) => b.name === branchName.value) || null)
-  const tree = computed(() => buildDocTree(docs.value))
+  const tree = computed(() => buildDocTree(docs.value, dirs.value))
+  /** 旧路径 → 当前路径（改名 / 移动前用过的名字） */
+  const aliasMap = computed<Record<string, string>>(() => {
+    const map: Record<string, string> = {}
+    for (const d of docs.value) {
+      for (const a of d.aliases ?? []) map[a] = d.path
+    }
+    return map
+  })
   const canWrite = computed(() =>
     project.value ? project.value.role === 'owner' || project.value.role === 'editor' : false,
   )
@@ -39,9 +48,13 @@ export const useProjectStore = defineStore('project', () => {
     docsLoading.value = true
     try {
       const b = branch ?? branchName.value
-      const data = await listDocs(project.value.slug, b)
+      const [data, dirList] = await Promise.all([
+        listDocs(project.value.slug, b),
+        listDirs(project.value.slug),
+      ])
       branchName.value = data.branch.name
       docs.value = data.docs
+      dirs.value = dirList
     } finally {
       docsLoading.value = false
     }
@@ -53,6 +66,7 @@ export const useProjectStore = defineStore('project', () => {
     commitCount.value = 0
     branchName.value = ''
     docs.value = []
+    dirs.value = []
   }
 
   return {
@@ -62,7 +76,9 @@ export const useProjectStore = defineStore('project', () => {
     branchName,
     branch,
     docs,
+    dirs,
     docsLoading,
+    aliasMap,
     tree,
     canWrite,
     docByPath,

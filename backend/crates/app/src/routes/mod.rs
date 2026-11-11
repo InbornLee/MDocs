@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod auth;
+pub mod dir;
 pub mod document;
 pub mod member;
 pub mod mr;

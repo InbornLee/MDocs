@@ -134,8 +134,17 @@ async function load() {
   loading.value = true
   doc.value = null
   try {
-    const d = store.docByPath(docPath.value)
+    // 旧 URL（文档改名 / 移动前）通过别名跳到当前位置
+    const direct = store.docByPath(docPath.value)
+    const aliasTarget = direct ? null : store.aliasMap[docPath.value]
+    const d = direct ?? (aliasTarget ? store.docByPath(aliasTarget) : undefined)
     if (!d) throw new Error(`文档 ${docPath.value} 未发布或不存在`)
+    if (d.path !== docPath.value) {
+      router.replace(
+        `/pub/${slug.value}/view/${encodeDocPath(d.path)}${route.hash || ''}`,
+      )
+      return
+    }
     doc.value = await getPublicDocContent(slug.value, d.id, store.detail?.branch.name)
     // the toolbar is fixed and the body scrolls: start a freshly opened document
     // at the top of that pane. A `#anchor` in the URL is left alone so deep
@@ -194,6 +203,7 @@ const {
 const onBodyClick = useDocLinks({
   docPath: () => docPath.value,
   allPaths: () => store.docs.map((d) => d.path),
+  aliases: () => store.aliasMap,
   buildHref: (path, anchor) =>
     `/pub/${slug.value}/view/${encodeDocPath(path)}${anchor ? '#' + anchor : ''}`,
   missingText: (path) => `链接目标 ${path} 未发布或不存在`,

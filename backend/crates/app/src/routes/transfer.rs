@@ -862,18 +862,38 @@ impl IntoResponseExt for (StatusCode, HeaderMap, Body) {
 
 // ---------- export handlers ----------
 
+#[derive(Deserialize)]
+struct ExportZipQuery {
+    branch: Option<String>,
+    /// 只导出某个目录（含其下所有子目录）的内容
+    path: Option<String>,
+}
+
 async fn export_zip(
     State(state): State<AppState>,
     Extension(cur): Extension<CurrentUser>,
     Path(slug): Path<String>,
-    Query(q): Query<BranchQuery>,
+    Query(q): Query<ExportZipQuery>,
 ) -> AppResult<Response> {
     let proj = perm::get_project(&state.db, &slug).await?;
     perm::require_role(&state.db, &proj, cur.id, Role::Public).await?;
     let br = vcs::resolve_branch(&state.db, &proj, q.branch.as_deref()).await?;
-    let docs = collect_alive(&state.db, &proj, &br).await?;
+    let dir = q
+        .path
+        .as_deref()
+        .map(|p| p.trim().trim_matches('/'))
+        .filter(|p| !p.is_empty());
+    let in_dir = |p: &str| match dir {
+        Some(d) => p == d || p.starts_with(&format!("{d}/")),
+        None => true,
+    };
+    let mut docs = collect_alive(&state.db, &proj, &br).await?;
+    docs.retain(|(path, _, _)| in_dir(path));
     if docs.is_empty() {
-        return Err(AppError::NotFound("no documents on this branch".into()));
+        return Err(AppError::NotFound(match dir {
+            Some(d) => format!("no documents in directory: {d}"),
+            None => "no documents on this branch".into(),
+        }));
     }
 
     let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -888,6 +908,9 @@ async fn export_zip(
     // attachments travel along, mirroring the path they were imported with so
     // the markdown references stay valid inside the archive
     for rel in attachment::list_all(&state, proj.id).await? {
+        if !in_dir(&rel) {
+            continue;
+        }
         let Ok(bytes) = attachment::read(&state, proj.id, &rel).await else {
             continue;
         };
@@ -901,7 +924,10 @@ async fn export_zip(
         .map_err(|e| AppError::Internal(format!("zip finish error: {e}")))?
         .into_inner();
 
-    let filename = format!("{}-{}.zip", proj.slug, br.name);
+    let filename = match dir {
+        Some(d) => format!("{}-{}-{}.zip", proj.slug, br.name, d.replace('/', "-")),
+        None => format!("{}-{}.zip", proj.slug, br.name),
+    };
     download_response(bytes, "application/zip", &filename)
 }
 

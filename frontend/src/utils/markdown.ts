@@ -380,21 +380,31 @@ export function resolveDocHref(
 
 /**
  * Map a resolved path onto an actual document path, tolerating links that
- * omit the extension and (for wiki links) bare file names.
+ * omit the extension and links whose directory no longer matches (a document
+ * or its directory was moved). Falling back to the file name is safe because
+ * a project keeps document names unique.
  */
 export function matchDocPath(
   allPaths: string[],
   resolved: string,
   isWiki = false,
+  aliases: Record<string, string> = {},
 ): string | null {
   const norm = (p: string) => p.replace(MD_EXT, '')
   const want = norm(resolved)
   const exact = allPaths.find((p) => norm(p) === want)
   if (exact) return exact
-  if (isWiki) {
-    const base = want.split('/').pop() ?? want
-    const candidates = allPaths.filter((p) => norm(p).split('/').pop() === base)
-    if (candidates.length === 1) return candidates[0]
-  }
+  const base = want.split('/').pop() ?? want
+  const candidates = allPaths.filter((p) => norm(p).split('/').pop() === base)
+  if (candidates.length === 1) return candidates[0]
+
+  // 改名 / 移动前的旧路径：真实文档永远优先，别名只在真实路径都没有命中时生效
+  const entries = Object.entries(aliases)
+  const aliasExact = entries.find(([p]) => norm(p) === want)
+  if (aliasExact) return aliasExact[1]
+  const aliasTargets = new Set(
+    entries.filter(([p]) => norm(p).split('/').pop() === base).map(([, target]) => target),
+  )
+  if (aliasTargets.size === 1) return [...aliasTargets][0]
   return null
 }

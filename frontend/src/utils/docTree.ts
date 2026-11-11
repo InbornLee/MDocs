@@ -9,6 +9,8 @@ export interface DocTreeNode<T> {
   isLeaf: boolean
   isDoc: boolean
   doc?: T
+  /** 真实目录节点的路径（如 `docs/arch`）；序号分组等虚拟节点没有 */
+  path?: string
   children?: DocTreeNode<T>[]
 }
 
@@ -38,7 +40,10 @@ function labelOf(path: string, chain: string[]): string {
   return name.slice(consumed) || name
 }
 
-export function buildDocTree<T extends { id: string; path: string }>(docs: T[]): DocTreeNode<T>[] {
+export function buildDocTree<T extends { id: string; path: string }>(
+  docs: T[],
+  explicitDirs: string[] = [],
+): DocTreeNode<T>[] {
   interface FileEntry {
     doc: T
     chain: string[]
@@ -49,6 +54,19 @@ export function buildDocTree<T extends { id: string; path: string }>(docs: T[]):
     files: FileEntry[]
   }
   const root: DirNode = { name: '', dirs: new Map(), files: [] }
+  // 显式创建的目录（含空目录）先摊成节点，后面再挂上文档
+  for (const dirPath of explicitDirs) {
+    const parts = dirPath.split('/').filter(Boolean)
+    let cur = root
+    for (const seg of parts) {
+      let next = cur.dirs.get(seg)
+      if (!next) {
+        next = { name: seg, dirs: new Map(), files: [] }
+        cur.dirs.set(seg, next)
+      }
+      cur = next
+    }
+  }
   for (const d of docs) {
     const parts = d.path.split('/').filter(Boolean)
     let cur = root
@@ -136,6 +154,7 @@ export function buildDocTree<T extends { id: string; path: string }>(docs: T[]):
           label: sub.name,
           isLeaf: false,
           isDoc: false,
+          path: p,
           children: toNodes(sub, p),
         }
       })

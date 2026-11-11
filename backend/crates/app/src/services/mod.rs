@@ -1,4 +1,5 @@
 pub mod api_token;
+pub mod attach_move;
 pub mod attachment;
 pub mod audit;
 pub mod auth;

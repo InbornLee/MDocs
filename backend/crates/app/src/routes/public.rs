@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::entities::{
-    branch, commit, commit_doc, doc_version, document, link_edge, project, user,
+    branch, commit, commit_doc, doc_alias, doc_version, document, link_edge, project, user,
 };
 use crate::error::{AppError, AppResult};
 use crate::services::{diff, search, site, vcs};
@@ -219,6 +219,8 @@ struct PublicDocItem {
     title: String,
     size_bytes: i64,
     updated_at: DateTime<Utc>,
+    /// 改名 / 移动前用过的路径（旧链接和旧书签靠它继续解析）
+    aliases: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -299,8 +301,27 @@ async fn get_project(
                 .get(&d.id)
                 .map(|s| s.updated_at)
                 .unwrap_or(d.updated_at),
+            aliases: Vec::new(),
         })
         .collect();
+    // 文档改名 / 移动后的旧路径（公开页的链接解析也要用）
+    if !docs.is_empty() {
+        let ids: Vec<Uuid> = docs.iter().map(|d| d.id).collect();
+        let mut aliases_by_doc: HashMap<Uuid, Vec<String>> = HashMap::new();
+        for a in doc_alias::Entity::find()
+            .filter(doc_alias::Column::ProjectId.eq(proj.id))
+            .filter(doc_alias::Column::DocumentId.is_in(ids))
+            .all(&state.db)
+            .await?
+        {
+            aliases_by_doc.entry(a.document_id).or_default().push(a.path);
+        }
+        for item in &mut items {
+            let mut paths = aliases_by_doc.remove(&item.id).unwrap_or_default();
+            paths.sort();
+            item.aliases = paths;
+        }
+    }
     items.sort_by(|a, b| a.path.cmp(&b.path));
 
     // link summary over published docs only

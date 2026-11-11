@@ -66,6 +66,7 @@ fn build_router(state: AppState) -> Router {
         .merge(routes::user::routes())
         .merge(routes::project::routes())
         .merge(routes::document::routes())
+        .merge(routes::dir::routes())
         .merge(routes::transfer::routes())
         .merge(routes::mr::routes())
         .merge(routes::member::routes())

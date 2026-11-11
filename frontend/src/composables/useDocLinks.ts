@@ -8,6 +8,8 @@ export interface DocLinksOptions {
   docPath: () => string
   /** 当前分支里可见的全部文档路径 */
   allPaths: () => string[]
+  /** 旧路径 → 当前路径（改名 / 移动后的别名） */
+  aliases?: () => Record<string, string>
   /** 命中目标后要跳转的地址 */
   buildHref: (path: string, anchor: string | null) => string
   /** 目标不在可见范围内时的提示语 */
@@ -49,7 +51,7 @@ export function useDocLinks(opts: DocLinksOptions) {
     )
     if (!resolved) return
 
-    const hit = matchDocPath(opts.allPaths(), resolved.path, isWiki)
+    const hit = matchDocPath(opts.allPaths(), resolved.path, isWiki, opts.aliases?.() ?? {})
     if (!hit) {
       message.warning(opts.missingText(resolved.path))
       return
