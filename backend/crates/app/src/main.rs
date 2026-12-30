@@ -44,7 +44,13 @@ async fn version(State(state): State<AppState>) -> Json<serde_json::Value> {
                 "get_link_graph",
                 "get_history",
                 "get_diff",
-                "list_attachments"
+                "list_attachments",
+                // 写工具（需 scope=write 的 API token + 项目编辑者权限）
+                "save_document",
+                "create_document",
+                "move_document",
+                "delete_document",
+                "revert_document",
             ],
             "resources": true,
             "prompts": ["answer_with_citations"],

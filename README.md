@@ -7,7 +7,7 @@
 MDocs 把散落的 Markdown 变成可协作、可追溯、可被 AI 直接使用的知识库：
 
 - **轻量**：一个 Rust 二进制同时提供 SPA、REST API 与 MCP 端点；SQLite 默认，无 Node / Python / JVM 运行时。
-- **AI 原生**：MCP Streamable HTTP 内置 11 个工具、Resources 与引用提示词，检索结果自带 URL、锚点、行号与版本。
+- **AI 原生**：MCP Streamable HTTP 内置 16 个工具（读 + 写）、Resources 与引用提示词，检索结果自带 URL、锚点、行号与版本；写工具同样走版本化提交，可查历史可回滚。
 - **检索优先**：中文 bigram + BM25 倒排索引，可选向量混合排序（RRF）；按标题分块，支持按节精读，而不是把整篇文档塞给模型。
 
 当前版本 **0.1.2**。检索与 AI 能力的评估、路线和取舍见 [docs/AI-KNOWLEDGE-BASE.md](docs/AI-KNOWLEDGE-BASE.md)。
@@ -210,6 +210,13 @@ MCP 端点与 REST API **同端口**，路径为 `/mcp`（Streamable HTTP）。
 | `get_history` | 版本历史（commit、作者、版本 id、是否当前版本） |
 | `get_diff` | 两个版本之间的 unified diff |
 | `list_attachments` | 文档引用的附件（路径 / URL / MIME / 大小），`all=true` 列项目全部附件 |
+| `save_document` | **写**：编辑单篇正文（`content` 全量覆盖，或 `edits` 局部替换 `old_text`→`new_text`），支持 `base_version_id` 乐观锁 |
+| `create_document` | **写**：新建文档（占路径、写首个版本） |
+| `move_document` | **写**：重命名 / 移动文档，旧路径存为别名，相对附件跟着走 |
+| `delete_document` | **写**：删除文档（deleted 提交，历史仍保留） |
+| `revert_document` | **写**：按 `commit_id` / `version_id` 回滚正文，生成新的 revert 提交 |
+
+写工具每次调用都会生成新的 `doc_version` + `commit`，因此可直接用 `get_history` / `get_diff` 查看改动并再次回滚。
 
 ### Resources 与 Prompt
 
@@ -219,9 +226,10 @@ MCP 端点与 REST API **同端口**，路径为 `/mcp`（Streamable HTTP）。
 ### 权限与治理
 
 - 匿名只能访问**公开项目**与已发布文档
-- 在「设置 → API Token」生成令牌（可设置有效期），通过 `Authorization: Bearer <token>` 访问自己作为成员的项目
+- 在「设置 → API Token」生成令牌（可选有效期、权限范围），通过 `Authorization: Bearer <token>` 访问自己作为成员的项目
+- token 分两种 scope：**只读**（默认，仅读工具）与**读写**（额外允许 5 个写工具，且要求你在项目里至少是编辑者）；本次迁移前的旧 token 一律降级为只读，需要写时重新生成
 - 服务端按 token / IP 做分钟级限流，429 带 `Retry-After` 与 `RateLimit-*`
-- 每次工具调用写入 `mcp_audit_log`：工具、项目、参数摘要、调用者、IP、成功/失败
+- 每次工具调用写入 `mcp_audit_log`：工具、项目、参数摘要（不落正文）、调用者、IP、成功/失败
 
 ### 客户端配置
 
@@ -337,7 +345,9 @@ mdocs-main/
   - 文档节点：查看 / 编辑 / 重命名 / 删除 / 导出 Markdown
   - 空目录持久化（`project_dirs`），目录改名 / 删除按前缀批量提交
   - 阅读页左侧文档树与工作台文档树行为一致
-- **待做**：OAuth 2.1 / token scope、附件签名 URL、ANN 索引、内置 `ask` 与知识质量治理
+  - MCP 写工具：`save_document` / `create_document` / `move_document` / `delete_document` / `revert_document`，每次写入都产生版本 + 提交，可查历史可回滚
+  - API token 增加 `scope`（`read` / `write`，默认 `read`），写工具要求 `write` scope + 项目编辑者角色；旧 token 自动降级为只读
+- **待做**：OAuth 2.1、附件签名 URL、ANN 索引、内置 `ask` 与知识质量治理
 
 详见 [docs/AI-KNOWLEDGE-BASE.md](docs/AI-KNOWLEDGE-BASE.md)。
 

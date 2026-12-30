@@ -11,6 +11,7 @@ mod m20261018_000003_doc_meta;
 mod m20261019_000001_widen_text_fields;
 mod m20261111_000001_project_dirs;
 mod m20261111_000002_doc_aliases;
+mod m20261112_000001_api_token_scope;
 
 pub struct Migrator;
 
@@ -29,6 +30,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261019_000001_widen_text_fields::Migration),
             Box::new(m20261111_000001_project_dirs::Migration),
             Box::new(m20261111_000002_doc_aliases::Migration),
+            Box::new(m20261112_000001_api_token_scope::Migration),
         ]
     }
 }

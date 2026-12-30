@@ -6,7 +6,7 @@
 ## 1. 结论
 
 MDocs 已经是一个**可直接接入 AI 客户端的文档知识库**：MCP Streamable HTTP 端点 `/mcp` 与 REST API 同进程，
-只读、按项目可见性鉴权，读的是 Markdown 源文，并额外提供链接图谱。
+默认只读（带 `scope=write` 的 token 可按项目角色写入），按项目可见性鉴权，读的是 Markdown 源文，并额外提供链接图谱。
 它适合「小到中等规模、中文为主、需要项目/分支/发布状态隔离」的场景；
 短板集中在**检索质量、上下文工程与治理**，而不是数据模型。
 
@@ -113,7 +113,7 @@ P1 分四个阶段推进：
   - `get_diff`（默认 head vs 上一版本，也可指定两端）
   - `list_attachments`：文档引用的附件（路径 / URL / MIME / 大小）+ 缺失引用；
     `all=true` 列项目全部附件（要求项目成员）
-  - 已知限制：OAuth 2.1 / token scope 尚未实现，仍是静态 Bearer token；
+  - 已知限制：OAuth 2.1 尚未实现，仍是静态 Bearer token；
     附件下载路由仍是无鉴权路径，后续可换签名 URL
 
 ### 0.1.3 — P2
@@ -169,12 +169,13 @@ chunk 表（跨后端统一）:
 | 能力 | 文件 |
 | --- | --- |
 | MCP 工具 / resources / prompts | `backend/crates/app/src/mcp.rs` |
+| 文档写操作（新建 / 编辑 / 移动 / 删除 / 回滚）| `backend/crates/app/src/services/doc_write.rs`（REST 与 MCP 共用） |
 | 分支快照缓存 | `backend/crates/app/src/services/snapshot.rs` |
 | 标题与分节 | `backend/crates/app/src/services/heading.rs` |
 | 检索匹配与评分 | `backend/crates/app/src/services/search.rs` |
 | MCP 审计 | `backend/crates/app/src/services/audit.rs` |
 | MCP 限流 | `backend/crates/app/src/services/rate_limit.rs` |
-| token 过期 | `backend/crates/app/src/services/api_token.rs` |
+| token 过期与 scope | `backend/crates/app/src/services/api_token.rs` |
 
 ## 7. 0.1.1 验证记录
 
@@ -207,3 +208,15 @@ chunk 表（跨后端统一）:
   - 所有 `/mcp` 响应带 `RateLimit-Limit`、`RateLimit-Remaining`、`RateLimit-Reset`
   - 429 额外带 `Retry-After`，JSON 体包含 `retry_after_seconds`
 - 验证：本地与线上均确认 `resources/read` 失败记录为 `ok=f`，且 `project` 正确。
+
+### 0.1.2 补丁：MCP 写工具与 token scope
+
+- 新增 5 个写工具：`save_document`（`content` 全量覆盖 / `edits` 局部替换，支持 `base_version_id` 乐观锁）、
+  `create_document`、`move_document`、`delete_document`、`revert_document`（按 `commit_id` / `version_id` 回滚）。
+- 每次写入都产生 `doc_versions` + `commit`（含 revert 的 `revert` 提交），所以历史可查、改动可逆；
+  编辑后可直接用 `get_history` / `get_diff` 核对。
+- 写操作核心逻辑抽到 `services/doc_write.rs`，REST 路由与 MCP 工具共用同一套实现，
+  链接重建（`links::after_commit`）、旧路径别名、附件随迁（`attach_move`）行为一致。
+- `api_tokens` 新增 `scope`（`read` 默认 / `write`）：写工具要求 token 带 `write` scope
+  且 token 拥有者在项目内至少是 Editor；迁移前的旧 token 一律降级为只读。
+- 审计摘要新增 `new_path` / `commit_id` / `version_id`，仍不记录文档正文。

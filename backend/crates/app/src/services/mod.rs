@@ -5,6 +5,7 @@ pub mod audit;
 pub mod auth;
 pub mod avatar;
 pub mod diff;
+pub mod doc_write;
 pub mod embedding;
 pub mod heading;
 pub mod index;

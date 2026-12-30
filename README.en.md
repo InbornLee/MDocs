@@ -7,7 +7,7 @@
 MDocs turns scattered Markdown into a collaborative, traceable knowledge base that AI can use directly:
 
 - **Lightweight**: one Rust binary serves the SPA, REST API and MCP endpoint; SQLite by default, no Node / Python / JVM runtime.
-- **AI-native**: built-in MCP Streamable HTTP with 11 tools, resources and a citation-oriented prompt. Every hit carries a URL, anchor, line range and version.
+- **AI-native**: built-in MCP Streamable HTTP with 16 tools (read + write), resources and a citation-oriented prompt. Every hit carries a URL, anchor, line range and version; writes are versioned commits that can be audited in history and reverted.
 - **Retrieval-first**: Chinese bigram + BM25 inverted index, optional vector hybrid ranking (RRF), heading-aware chunks, and section-level reading instead of dumping whole documents into a model.
 
 Current version: **0.1.2**. Evaluation, roadmap and trade-offs are in [docs/AI-KNOWLEDGE-BASE.md](docs/AI-KNOWLEDGE-BASE.md).
@@ -211,6 +211,13 @@ The MCP endpoint shares the HTTP port with the REST API: `/mcp` (Streamable HTTP
 | `get_history` | Version history (commit, author, version id, current flag) |
 | `get_diff` | Unified diff between two versions |
 | `list_attachments` | Attachments referenced by a document (path / URL / MIME / size); `all=true` lists every project attachment |
+| `save_document` | **Write**: edit one document (`content` replaces the whole body, or `edits` applies `old_text` → `new_text` replacements); supports `base_version_id` optimistic locking |
+| `create_document` | **Write**: create a document at `path` |
+| `move_document` | **Write**: rename / move a document; the old path stays as an alias and relative attachments move along |
+| `delete_document` | **Write**: delete a document (`deleted` commit, history kept) |
+| `revert_document` | **Write**: roll the body back to a `commit_id` / `version_id`, creating a new `revert` commit |
+
+Every write creates a new `doc_version` + `commit`, so `get_history` / `get_diff` show what changed and `revert_document` rolls it back.
 
 ### Resources and prompt
 
@@ -220,9 +227,10 @@ The MCP endpoint shares the HTTP port with the REST API: `/mcp` (Streamable HTTP
 ### Access and governance
 
 - Anonymous callers only see **public projects** and published documents
-- Create an API token in Settings → API Token (with optional expiry) and send `Authorization: Bearer <token>` to reach projects you are a member of
+- Create an API token in Settings → API Token (optional expiry and scope) and send `Authorization: Bearer <token>` to reach projects you are a member of
+- Tokens have a `scope`: **read** (default, read tools only) or **write** (also allows the five write tools, still requiring the Editor role on the project); tokens created before this migration are downgraded to read-only
 - Per-token/IP rate limiting; 429 responses include `Retry-After` and `RateLimit-*`
-- Every tool call is written to `mcp_audit_log`: tool, project, argument summary, caller, IP, success/failure
+- Every tool call is written to `mcp_audit_log`: tool, project, argument summary (never document text), caller, IP, success/failure
 
 ### Client configuration
 
@@ -338,7 +346,9 @@ All non-public endpoints require `Authorization: Bearer <JWT>`.
   - document nodes: view / edit / rename / delete / export Markdown
   - persistent empty directories (`project_dirs`); rename and delete apply to the whole subtree in one commit
   - identical behaviour in the reader-side tree and the workbench tree
-- **Next**: OAuth 2.1 / token scopes, signed attachment URLs, ANN index, built-in `ask` and knowledge-quality checks
+  - MCP write tools: `save_document` / `create_document` / `move_document` / `delete_document` / `revert_document`; every write is a version + commit, so it shows up in history and can be reverted
+  - API token `scope` (`read` / `write`, default `read`); write tools require `write` scope plus the Editor role, existing tokens become read-only
+- **Next**: OAuth 2.1, signed attachment URLs, ANN index, built-in `ask` and knowledge-quality checks
 
 See [docs/AI-KNOWLEDGE-BASE.md](docs/AI-KNOWLEDGE-BASE.md) for details.
 

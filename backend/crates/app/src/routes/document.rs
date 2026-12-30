@@ -6,17 +6,13 @@ use axum::{
     Extension, Json, Router,
 };
 use chrono::{DateTime, Utc};
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set, TransactionTrait,
-};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::entities::{commit, commit_doc, doc_alias, doc_version, document, link_edge, user};
 use crate::error::{AppError, AppResult};
-use crate::services::{
-    attach_move, auth::CurrentUser, diff, links, links::LinkUpdate, perm, perm::Role, search, vcs,
-};
+use crate::services::{auth::CurrentUser, diff, doc_write, perm, perm::Role, search, vcs};
 use crate::state::AppState;
 
 pub fn routes() -> Router<AppState> {
@@ -119,7 +115,10 @@ async fn list_docs(
     let mut aliases_by_doc: std::collections::HashMap<Uuid, Vec<String>> =
         std::collections::HashMap::new();
     for a in alias_rows {
-        aliases_by_doc.entry(a.document_id).or_default().push(a.path);
+        aliases_by_doc
+            .entry(a.document_id)
+            .or_default()
+            .push(a.path);
     }
     for paths in aliases_by_doc.values_mut() {
         paths.sort();
@@ -191,142 +190,24 @@ async fn create_doc(
 ) -> AppResult<Json<serde_json::Value>> {
     let proj = perm::get_project(&state.db, &slug).await?;
     perm::require_role(&state.db, &proj, cur.id, Role::Editor).await?;
-    let path = req.path.trim().trim_start_matches("./").to_string();
-    vcs::validate_doc_path(&path)?;
     let br = vcs::resolve_branch(&state.db, &proj, req.branch.as_deref()).await?;
-
-    // path must not be taken by a live doc on this branch
-    let graph = vcs::CommitGraph::load(&state.db, proj.id).await?;
-    let states = vcs::branch_doc_states(&state.db, &graph, br.head_commit_id).await?;
-    check_path_free(&state.db, &proj, &states, &path, None).await?;
-
-    let now = Utc::now();
-    let title = vcs::extract_title(&req.content, &path);
-    let txn = state.db.begin().await?;
-
-    // reuse the documents row if the path existed before (deleted doc)
-    let doc = match document::Entity::find()
-        .filter(document::Column::ProjectId.eq(proj.id))
-        .filter(document::Column::Path.eq(&path))
-        .one(&txn)
-        .await?
-    {
-        Some(existing) => {
-            let mut am = existing.into_active_model();
-            am.title = Set(title.clone());
-            am.updated_at = Set(now);
-            am.update(&txn).await?
-        }
-        None => {
-            document::ActiveModel {
-                id: Set(Uuid::now_v7()),
-                project_id: Set(proj.id),
-                path: Set(path.clone()),
-                title: Set(title.clone()),
-                published: Set(true),
-                created_at: Set(now),
-                updated_at: Set(now),
-            }
-            .insert(&txn)
-            .await?
-        }
-    };
-
-    let ver = vcs::create_version(&txn, doc.id, &req.content, cur.id).await?;
-    let commit = vcs::create_commit(
-        &txn,
-        proj.id,
-        br.id,
-        br.head_commit_id,
+    let out = doc_write::create(
+        &state,
+        &proj,
+        &br,
+        &req.path,
+        &req.content,
         cur.id,
-        &req.message
-            .clone()
-            .unwrap_or_else(|| format!("create {path}")),
-        "edit",
-        vec![vcs::Change {
-            document_id: doc.id,
-            change_type: "added",
-            version_id: Some(ver.id),
-            old_path: None,
-        }],
+        req.message.as_deref(),
     )
     .await?;
-    links::after_commit(
-        &txn,
-        proj.id,
-        br.id,
-        Some(commit.id),
-        &[LinkUpdate {
-            doc_id: doc.id,
-            path: &path,
-            content: Some(&req.content),
-        }],
-    )
-    .await?;
-    txn.commit().await?;
-
     Ok(Json(serde_json::json!({
-        "id": doc.id,
-        "path": path,
-        "title": title,
-        "version_id": ver.id,
-        "commit_id": commit.id,
+        "id": out.doc_id,
+        "path": out.path,
+        "title": out.title,
+        "version_id": out.version_id,
+        "commit_id": out.commit_id,
     })))
-}
-
-/// Reject a path that collides with a live document: either the very same path,
-/// or the same file name under another directory (which would put a second copy
-/// of an existing document in the project). `exclude` skips the document that is
-/// being renamed.
-async fn check_path_free(
-    db: &sea_orm::DatabaseConnection,
-    proj: &crate::entities::project::Model,
-    states: &std::collections::HashMap<Uuid, vcs::DocState>,
-    path: &str,
-    exclude: Option<Uuid>,
-) -> AppResult<()> {
-    let alive: Vec<Uuid> = states
-        .values()
-        .filter(|s| s.change_type != "deleted")
-        .map(|s| s.document_id)
-        .filter(|id| Some(*id) != exclude)
-        .collect();
-    if alive.is_empty() {
-        return Ok(());
-    }
-    let docs = document::Entity::find()
-        .filter(document::Column::ProjectId.eq(proj.id))
-        .filter(document::Column::Id.is_in(alive))
-        .all(db)
-        .await?;
-    if docs.iter().any(|d| d.path == path) {
-        return Err(AppError::Conflict(format!(
-            "a document already exists at this path: {path}"
-        )));
-    }
-    let name = path.rsplit('/').next().unwrap_or(path);
-    if let Some(same) = docs
-        .iter()
-        .find(|d| d.path.rsplit('/').next().unwrap_or(d.path.as_str()) == name)
-    {
-        return Err(AppError::Conflict(format!(
-            "another document with the same file name exists in this project: {}",
-            same.path
-        )));
-    }
-    Ok(())
-}
-
-async fn load_doc(
-    db: &sea_orm::DatabaseConnection,
-    proj: &crate::entities::project::Model,
-    doc_id: Uuid,
-) -> AppResult<document::Model> {
-    document::Entity::find_by_id(doc_id)
-        .one(db)
-        .await?
-        .filter(|d| d.project_id == proj.id)
-        .ok_or_else(|| AppError::NotFound("document not found".into()))
 }
 
 #[derive(Serialize)]
@@ -377,7 +258,7 @@ async fn get_doc_content(
     let proj = perm::get_project(&state.db, &slug).await?;
     perm::require_role(&state.db, &proj, cur.id, Role::Public).await?;
     let br = vcs::resolve_branch(&state.db, &proj, q.branch.as_deref()).await?;
-    let doc = load_doc(&state.db, &proj, doc_id).await?;
+    let doc = doc_write::load_doc(&state.db, &proj, doc_id).await?;
 
     let graph = vcs::CommitGraph::load(&state.db, proj.id).await?;
     let st = vcs::doc_state(&state.db, &graph, br.head_commit_id, doc_id)
@@ -427,86 +308,30 @@ async fn save_doc(
     let proj = perm::get_project(&state.db, &slug).await?;
     perm::require_role(&state.db, &proj, cur.id, Role::Editor).await?;
     let br = vcs::resolve_branch(&state.db, &proj, req.branch.as_deref()).await?;
-    let doc = load_doc(&state.db, &proj, doc_id).await?;
-
-    let graph = vcs::CommitGraph::load(&state.db, proj.id).await?;
-    let st = vcs::doc_state(&state.db, &graph, br.head_commit_id, doc_id)
-        .await?
-        .filter(|s| s.change_type != "deleted")
-        .ok_or_else(|| AppError::NotFound("document not on this branch".into()))?;
-
-    // optimistic lock: client must have based its edit on the current version
-    if let Some(base) = req.base_version_id {
-        if st.version_id != Some(base) {
-            return Err(AppError::Conflict(
-                "document changed by someone else, reload and retry".into(),
-            ));
-        }
-    }
-
-    // no-op when content is identical
-    let Some(cur_vid) = st.version_id else {
-        return Err(AppError::NotFound("document has no content".into()));
-    };
-    let cur_ver = doc_version::Entity::find_by_id(cur_vid)
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| AppError::Internal("version missing".into()))?;
-    if cur_ver.content_hash == vcs::sha256_hex(&req.content) {
+    let out = doc_write::save(
+        &state,
+        &proj,
+        &br,
+        doc_id,
+        cur.id,
+        &req.content,
+        req.message.as_deref(),
+        req.base_version_id,
+    )
+    .await?;
+    if out.unchanged {
         return Ok(Json(serde_json::json!({
-            "id": doc.id, "version_id": st.version_id, "commit_id": st.commit_id,
+            "id": doc_id,
+            "version_id": out.version_id,
+            "commit_id": out.commit_id,
             "unchanged": true,
         })));
     }
-
-    let now = Utc::now();
-    let doc_path = doc.path.clone();
-    let title = vcs::extract_title(&req.content, &doc.path);
-    let txn = state.db.begin().await?;
-    let ver = vcs::create_version(&txn, doc.id, &req.content, cur.id).await?;
-    let commit = vcs::create_commit(
-        &txn,
-        proj.id,
-        br.id,
-        br.head_commit_id,
-        cur.id,
-        &req.message
-            .clone()
-            .unwrap_or_else(|| format!("edit {}", doc.path)),
-        "edit",
-        vec![vcs::Change {
-            document_id: doc.id,
-            change_type: "modified",
-            version_id: Some(ver.id),
-            old_path: None,
-        }],
-    )
-    .await?;
-
-    let mut am: document::ActiveModel = doc.into_active_model();
-    am.title = Set(title);
-    am.updated_at = Set(now);
-    am.update(&txn).await?;
-
-    links::after_commit(
-        &txn,
-        proj.id,
-        br.id,
-        Some(commit.id),
-        &[LinkUpdate {
-            doc_id,
-            path: &doc_path,
-            content: Some(&req.content),
-        }],
-    )
-    .await?;
-
-    txn.commit().await?;
     Ok(Json(serde_json::json!({
         "id": doc_id,
-        "version_id": ver.id,
-        "commit_id": commit.id,
-        "updated_at": now,
+        "version_id": out.version_id,
+        "commit_id": out.commit_id,
+        "updated_at": out.updated_at,
     })))
 }
 
@@ -525,91 +350,29 @@ async fn move_doc(
 ) -> AppResult<Json<serde_json::Value>> {
     let proj = perm::get_project(&state.db, &slug).await?;
     perm::require_role(&state.db, &proj, cur.id, Role::Editor).await?;
-    let new_path = req.new_path.trim().trim_start_matches("./").to_string();
-    vcs::validate_doc_path(&new_path)?;
     let br = vcs::resolve_branch(&state.db, &proj, req.branch.as_deref()).await?;
-    let doc = load_doc(&state.db, &proj, doc_id).await?;
-
-    let graph = vcs::CommitGraph::load(&state.db, proj.id).await?;
-    let states = vcs::branch_doc_states(&state.db, &graph, br.head_commit_id).await?;
-    let st = states
-        .get(&doc_id)
-        .filter(|s| s.change_type != "deleted")
-        .ok_or_else(|| AppError::NotFound("document not on this branch".into()))?;
-    if doc.path == new_path {
-        return Ok(Json(
-            serde_json::json!({ "id": doc_id, "path": new_path, "unchanged": true }),
-        ));
-    }
-    check_path_free(&state.db, &proj, &states, &new_path, Some(doc_id)).await?;
-
-    let old_path = doc.path.clone();
-    let now = Utc::now();
-    let txn = state.db.begin().await?;
-    let commit = vcs::create_commit(
-        &txn,
-        proj.id,
-        br.id,
-        br.head_commit_id,
-        cur.id,
-        &req.message
-            .clone()
-            .unwrap_or_else(|| format!("move {old_path} -> {new_path}")),
-        "edit",
-        vec![vcs::Change {
-            document_id: doc.id,
-            change_type: "renamed",
-            version_id: st.version_id,
-            old_path: Some(old_path.clone()),
-        }],
-    )
-    .await?;
-
-    let mut am: document::ActiveModel = doc.into_active_model();
-    am.path = Set(new_path.clone());
-    am.updated_at = Set(now);
-    am.update(&txn).await?;
-    // 旧路径保留为别名：旧链接 / 旧书签仍能解析到这篇文档
-    links::record_alias(&txn, proj.id, doc_id, &old_path).await?;
-
-    // relative links resolve against the new location: re-extract this doc's links
-    let content = match st.version_id {
-        Some(vid) => doc_version::Entity::find_by_id(vid)
-            .one(&txn)
-            .await?
-            .map(|v| v.content),
-        None => None,
-    };
-    links::after_commit(
-        &txn,
-        proj.id,
-        br.id,
-        Some(commit.id),
-        &[LinkUpdate {
-            doc_id,
-            path: &new_path,
-            content: content.as_deref(),
-        }],
-    )
-    .await?;
-
-    txn.commit().await?;
-
-    // 文档里的相对图片跟着文档目录走；失败不回滚已提交的移动，只告警。
-    let assets = attach_move::after_docs_moved(
+    let out = doc_write::move_doc(
         &state,
-        proj.id,
-        Some(commit.id),
-        &[(doc_id, old_path.clone(), new_path.clone())],
+        &proj,
+        &br,
+        doc_id,
+        &req.new_path,
+        cur.id,
+        req.message.as_deref(),
     )
-    .await
-    .unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "move attachments after document move failed");
-        Default::default()
-    });
-
+    .await?;
+    if out.unchanged {
+        return Ok(Json(serde_json::json!({
+            "id": doc_id,
+            "path": out.path,
+            "unchanged": true,
+        })));
+    }
     Ok(Json(serde_json::json!({
-        "id": doc_id, "path": new_path, "commit_id": commit.id, "assets": assets,
+        "id": doc_id,
+        "path": out.path,
+        "commit_id": out.commit_id,
+        "assets": out.assets,
     })))
 }
 
@@ -622,49 +385,11 @@ async fn delete_doc(
     let proj = perm::get_project(&state.db, &slug).await?;
     perm::require_role(&state.db, &proj, cur.id, Role::Editor).await?;
     let br = vcs::resolve_branch(&state.db, &proj, q.branch.as_deref()).await?;
-    let doc = load_doc(&state.db, &proj, doc_id).await?;
-
-    let graph = vcs::CommitGraph::load(&state.db, proj.id).await?;
-    let alive = vcs::doc_state(&state.db, &graph, br.head_commit_id, doc_id)
-        .await?
-        .is_some_and(|s| s.change_type != "deleted");
-    if !alive {
-        return Err(AppError::NotFound("document not on this branch".into()));
-    }
-    let path = doc.path.clone();
-    let txn = state.db.begin().await?;
-    let commit = vcs::create_commit(
-        &txn,
-        proj.id,
-        br.id,
-        br.head_commit_id,
-        cur.id,
-        &format!("delete {path}"),
-        "edit",
-        vec![vcs::Change {
-            document_id: doc.id,
-            change_type: "deleted",
-            version_id: None,
-            old_path: Some(path.clone()),
-        }],
-    )
-    .await?;
-    links::after_commit(
-        &txn,
-        proj.id,
-        br.id,
-        Some(commit.id),
-        &[LinkUpdate {
-            doc_id,
-            path: &path,
-            content: None,
-        }],
-    )
-    .await?;
-    txn.commit().await?;
-    Ok(Json(
-        serde_json::json!({ "id": doc_id, "commit_id": commit.id }),
-    ))
+    let out = doc_write::delete(&state, &proj, &br, doc_id, cur.id, None).await?;
+    Ok(Json(serde_json::json!({
+        "id": doc_id,
+        "commit_id": out.commit_id,
+    })))
 }
 
 // ---------- version history / diff / revert ----------
@@ -692,7 +417,7 @@ async fn doc_history(
     let proj = perm::get_project(&state.db, &slug).await?;
     perm::require_role(&state.db, &proj, cur.id, Role::Public).await?;
     let br = vcs::resolve_branch(&state.db, &proj, q.branch.as_deref()).await?;
-    load_doc(&state.db, &proj, doc_id).await?;
+    doc_write::load_doc(&state.db, &proj, doc_id).await?;
 
     let Some(head) = br.head_commit_id else {
         return Ok(Json(vec![]));
@@ -780,26 +505,6 @@ async fn doc_history(
 }
 
 /// Content of a document as recorded by a specific commit (None => absent/deleted).
-async fn content_at_commit(
-    db: &sea_orm::DatabaseConnection,
-    doc_id: Uuid,
-    commit_id: Uuid,
-) -> AppResult<Option<String>> {
-    let cd = commit_doc::Entity::find()
-        .filter(commit_doc::Column::DocumentId.eq(doc_id))
-        .filter(commit_doc::Column::CommitId.eq(commit_id))
-        .one(db)
-        .await?;
-    let Some(cd) = cd else { return Ok(None) };
-    let Some(vid) = cd.version_id else {
-        return Ok(None);
-    };
-    Ok(doc_version::Entity::find_by_id(vid)
-        .one(db)
-        .await?
-        .map(|v| v.content))
-}
-
 #[derive(Deserialize)]
 struct DiffQuery {
     branch: Option<String>,
@@ -821,13 +526,6 @@ struct DiffDto {
     new_content: String,
 }
 
-fn short_id(id: Option<Uuid>) -> String {
-    match id {
-        Some(u) => u.to_string().chars().take(8).collect(),
-        None => "current".to_string(),
-    }
-}
-
 async fn doc_diff(
     State(state): State<AppState>,
     Extension(cur): Extension<CurrentUser>,
@@ -837,16 +535,16 @@ async fn doc_diff(
     let proj = perm::get_project(&state.db, &slug).await?;
     perm::require_role(&state.db, &proj, cur.id, Role::Public).await?;
     let br = vcs::resolve_branch(&state.db, &proj, q.branch.as_deref()).await?;
-    load_doc(&state.db, &proj, doc_id).await?;
+    doc_write::load_doc(&state.db, &proj, doc_id).await?;
 
     let old_content = match q.from {
-        Some(c) => content_at_commit(&state.db, doc_id, c)
+        Some(c) => doc_write::content_at_commit(&state.db, doc_id, c)
             .await?
             .unwrap_or_default(),
         None => String::new(),
     };
     let new_content = match q.to {
-        Some(c) => content_at_commit(&state.db, doc_id, c)
+        Some(c) => doc_write::content_at_commit(&state.db, doc_id, c)
             .await?
             .unwrap_or_default(),
         None => {
@@ -869,8 +567,8 @@ async fn doc_diff(
         branch: br.name,
         from_commit: q.from,
         to_commit: q.to,
-        from_label: short_id(q.from),
-        to_label: short_id(q.to),
+        from_label: doc_write::short_id(q.from),
+        to_label: doc_write::short_id(q.to),
         has_changes: !text.is_empty(),
         diff: text,
         old_content,
@@ -997,83 +695,35 @@ async fn revert_doc(
     let proj = perm::get_project(&state.db, &slug).await?;
     perm::require_role(&state.db, &proj, cur.id, Role::Editor).await?;
     let br = vcs::resolve_branch(&state.db, &proj, req.branch.as_deref()).await?;
-    let doc = load_doc(&state.db, &proj, doc_id).await?;
-
-    let restored = content_at_commit(&state.db, doc_id, req.commit_id)
+    let restored = doc_write::content_at_commit(&state.db, doc_id, req.commit_id)
         .await?
         .ok_or_else(|| {
             AppError::BadRequest(
                 "revision not found for this document, or it was a deletion".into(),
             )
         })?;
-
-    let graph = vcs::CommitGraph::load(&state.db, proj.id).await?;
-    let st = vcs::doc_state(&state.db, &graph, br.head_commit_id, doc_id).await?;
-    let alive = st.as_ref().is_some_and(|s| s.change_type != "deleted");
-
-    // no-op if the target revision already matches the branch state
-    if let Some(cur_vid) = st.as_ref().and_then(|s| s.version_id) {
-        if let Some(cur_ver) = doc_version::Entity::find_by_id(cur_vid)
-            .one(&state.db)
-            .await?
-        {
-            if cur_ver.content_hash == vcs::sha256_hex(&restored) {
-                return Ok(Json(serde_json::json!({
-                    "id": doc_id, "unchanged": true, "version_id": cur_vid,
-                })));
-            }
-        }
-    }
-
-    let path = doc.path.clone();
-    let title = vcs::extract_title(&restored, &path);
-    let now = Utc::now();
-    let txn = state.db.begin().await?;
-    let ver = vcs::create_version(&txn, doc_id, &restored, cur.id).await?;
-    let message = req
-        .message
-        .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| format!("revert {path} to {}", short_id(Some(req.commit_id))));
-    let commit = vcs::create_commit(
-        &txn,
-        proj.id,
-        br.id,
-        br.head_commit_id,
+    let out = doc_write::revert(
+        &state,
+        &proj,
+        &br,
+        doc_id,
         cur.id,
-        &message,
-        "revert",
-        vec![vcs::Change {
-            document_id: doc_id,
-            change_type: if alive { "modified" } else { "added" },
-            version_id: Some(ver.id),
-            old_path: None,
-        }],
+        &restored,
+        Some(req.commit_id),
+        req.message.as_deref(),
     )
     .await?;
-
-    let mut am: document::ActiveModel = doc.into_active_model();
-    am.title = Set(title);
-    am.updated_at = Set(now);
-    am.update(&txn).await?;
-
-    links::after_commit(
-        &txn,
-        proj.id,
-        br.id,
-        Some(commit.id),
-        &[LinkUpdate {
-            doc_id,
-            path: &path,
-            content: Some(&restored),
-        }],
-    )
-    .await?;
-    txn.commit().await?;
-
+    if out.unchanged {
+        return Ok(Json(serde_json::json!({
+            "id": doc_id,
+            "unchanged": true,
+            "version_id": out.version_id,
+        })));
+    }
     Ok(Json(serde_json::json!({
         "id": doc_id,
-        "version_id": ver.id,
-        "commit_id": commit.id,
+        "version_id": out.version_id,
+        "commit_id": out.commit_id,
         "restored_from": req.commit_id,
         "branch": br.name,
     })))
@@ -1096,7 +746,7 @@ async fn set_published(
 ) -> AppResult<Json<serde_json::Value>> {
     let proj = perm::get_project(&state.db, &slug).await?;
     perm::require_role(&state.db, &proj, cur.id, Role::Editor).await?;
-    let doc = load_doc(&state.db, &proj, doc_id).await?;
+    let doc = doc_write::load_doc(&state.db, &proj, doc_id).await?;
 
     let mut am: document::ActiveModel = doc.into_active_model();
     am.published = Set(req.published);

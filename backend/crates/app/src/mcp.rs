@@ -1,10 +1,14 @@
 //! MCP server exposing documentation as an AI knowledge base.
 //!
-//! Served over the Streamable HTTP transport at `/mcp`. Access is read-only and
-//! scoped exactly like the public site: only projects with `visibility =
+//! Served over the Streamable HTTP transport at `/mcp`. Read tools follow the same
+//! visibility rules as the public site: only projects with `visibility =
 //! "public"` and documents with `published = true` are visible to anonymous
 //! callers. A valid `Authorization: Bearer mdocs_...` token widens the scope to
 //! every project the token owner is a member of, including unpublished drafts.
+//! Write tools (`save_document` / `create_document` / `move_document` /
+//! `delete_document` / `revert_document`) additionally require a token with
+//! `scope=write` and the Editor role, and every write creates a version +
+//! commit so it stays visible in history and can be reverted.
 //!
 //! Besides tools, the server exposes MCP resources (`mdocs://{project}/{path}`)
 //! so clients can pull documents directly, and a citation-oriented prompt.
@@ -37,7 +41,7 @@ use crate::entities::{
     branch, commit, commit_doc, doc_version, document, project, project_member, user,
 };
 use crate::services::{
-    attachment, audit, diff, heading,
+    attachment, audit, diff, doc_write, heading,
     perm::{self, Role as ProjectRole},
     snapshot, vcs,
 };
@@ -411,6 +415,107 @@ pub struct AttachmentResult {
     pub missing: Vec<String>,
 }
 
+// ---------- write tools (scope=write) ----------
+
+/// 局部替换：把 `old_text` 换成 `new_text`
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TextEdit {
+    /// 要被替换的原文片段；默认必须在当前正文里恰好出现一次
+    pub old_text: String,
+    /// 替换后的文本（可为空字符串，表示删除）
+    #[serde(default)]
+    pub new_text: String,
+    /// 允许 old_text 出现多处时全部替换
+    #[serde(default)]
+    pub replace_all: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SaveDocumentArgs {
+    pub project: String,
+    /// 文档路径，例如 "docs/arch/db.md"。`path` 与 `doc_id` 二选一。
+    #[serde(default)]
+    pub path: Option<String>,
+    /// 文档 id（UUID）。`path` 与 `doc_id` 二选一。
+    #[serde(default)]
+    pub doc_id: Option<String>,
+    /// 分支名；不传则写入项目的默认分支
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// 全量替换后的正文；与 `edits` 二选一
+    #[serde(default)]
+    pub content: Option<String>,
+    /// 局部替换列表（按顺序应用）；与 `content` 二选一
+    #[serde(default)]
+    pub edits: Option<Vec<TextEdit>>,
+    /// 乐观锁：必须等于当前 head 版本 id（来自 read_document），否则报冲突
+    #[serde(default)]
+    pub base_version_id: Option<String>,
+    /// 提交信息（在历史里可见）
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateDocumentArgs {
+    pub project: String,
+    /// 新文档路径，例如 "docs/guide/new.md"
+    pub path: String,
+    /// 文档正文（Markdown）
+    pub content: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MoveDocumentArgs {
+    pub project: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub doc_id: Option<String>,
+    /// 新路径（改名 / 移动）
+    pub new_path: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeleteDocumentArgs {
+    pub project: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub doc_id: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RevertDocumentArgs {
+    pub project: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub doc_id: Option<String>,
+    /// 回滚到该提交里的正文（来自 get_history）。与 `version_id` 二选一。
+    #[serde(default)]
+    pub commit_id: Option<String>,
+    /// 回滚到该版本的内容（来自 get_history）。与 `commit_id` 二选一。
+    #[serde(default)]
+    pub version_id: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
 // ---------- caller / scope ----------
 
 /// 调用者身份：不带 token 只能看公开项目与已发布文档；
@@ -426,6 +531,8 @@ struct CallerInfo {
     user_id: Option<Uuid>,
     token_prefix: Option<String>,
     client_ip: Option<String>,
+    /// API token 的权限范围（read / write）；匿名调用为 None
+    token_scope: Option<String>,
 }
 
 /// `call_tool` 统一完成鉴权后放进请求扩展，工具只消费结果，避免重复查 token。
@@ -433,6 +540,14 @@ struct CallerInfo {
 struct ResolvedCaller {
     caller: Caller,
     info: CallerInfo,
+}
+
+impl ResolvedCaller {
+    /// 是否允许调用写工具：必须带 write scope 的 token
+    fn can_write(&self) -> bool {
+        matches!(self.caller, Caller::User(_))
+            && self.info.token_scope.as_deref() == Some(crate::services::api_token::SCOPE_WRITE)
+    }
 }
 
 fn client_ip(parts: &Parts) -> Option<String> {
@@ -470,6 +585,7 @@ async fn caller(state: &AppState, parts: &Parts) -> Result<(Caller, CallerInfo),
                 user_id: None,
                 token_prefix: None,
                 client_ip: ip,
+                token_scope: None,
             },
         ));
     };
@@ -481,8 +597,9 @@ async fn caller(state: &AppState, parts: &Parts) -> Result<(Caller, CallerInfo),
         .or_else(|| text.strip_prefix("bearer "))
         .ok_or_else(|| McpError::invalid_request("Authorization must be `Bearer <token>`", None))?;
 
-    match crate::services::api_token::resolve(&state.db, token).await {
-        Ok(Some(uid)) => {
+    match crate::services::api_token::resolve_auth(&state.db, token).await {
+        Ok(Some(auth)) => {
+            let uid = auth.user_id;
             // 被禁用的账号连 API token 也一并失效
             let u = crate::services::auth::load_user(&state.db, uid)
                 .await
@@ -496,6 +613,7 @@ async fn caller(state: &AppState, parts: &Parts) -> Result<(Caller, CallerInfo),
                     user_id: Some(uid),
                     token_prefix: Some(crate::services::api_token::display_prefix(token)),
                     client_ip: ip,
+                    token_scope: Some(auth.scope),
                 },
             ))
         }
@@ -776,7 +894,16 @@ fn audit_detail(args: &Option<serde_json::Map<String, serde_json::Value>>) -> Op
     let a = args.as_ref()?;
     let mut out = Vec::new();
     for key in [
-        "query", "path", "section", "doc_id", "branch", "offset", "limit",
+        "query",
+        "path",
+        "new_path",
+        "section",
+        "doc_id",
+        "branch",
+        "commit_id",
+        "version_id",
+        "offset",
+        "limit",
     ] {
         match a.get(key) {
             Some(serde_json::Value::String(s)) if !s.is_empty() => out.push(format!("{key}={s}")),
@@ -793,6 +920,125 @@ fn audit_detail(args: &Option<serde_json::Map<String, serde_json::Value>>) -> Op
 
 fn ts(t: chrono::DateTime<chrono::Utc>) -> String {
     t.to_rfc3339()
+}
+
+// ---------- write tool helpers ----------
+
+/// 写工具入口校验：必须带 `scope=write` 的 API token，且在项目中至少是 Editor。
+async fn write_scope(
+    state: &AppState,
+    project_slug: &str,
+    branch_name: Option<&str>,
+    resolved: &ResolvedCaller,
+) -> Result<(Scope, Uuid), McpError> {
+    let uid = match resolved.caller {
+        Caller::User(id) => id,
+        Caller::Anon => {
+            return Err(McpError::invalid_params(
+                "write tools require an API token with scope=write (create one in Settings → API token) sent as `Authorization: Bearer mdocs_...`",
+                None,
+            ))
+        }
+    };
+    if !resolved.can_write() {
+        return Err(McpError::invalid_params(
+            "this API token is read-only (scope=read); create a token with scope=write in Settings → API token to edit documents",
+            None,
+        ));
+    }
+    let sc = scope(state, project_slug, branch_name, Caller::User(uid)).await?;
+    let role = perm::project_role(&state.db, &sc.proj, uid)
+        .await
+        .map_err(err)?;
+    if role < ProjectRole::Editor {
+        return Err(McpError::invalid_params(
+            format!(
+                "permission denied: you need the Editor role on project '{}'",
+                sc.proj.slug
+            ),
+            None,
+        ));
+    }
+    Ok((sc, uid))
+}
+
+/// 写工具定位文档：按 `path` / `doc_id` 在当前分支快照里找存活文档。
+async fn target_doc(
+    state: &AppState,
+    sc: &Scope,
+    project: &str,
+    path: Option<&str>,
+    doc_id: Option<&str>,
+) -> Result<snapshot::DocSnapshot, McpError> {
+    if path.is_none() && doc_id.is_none() {
+        return Err(McpError::invalid_params(
+            "provide either `path` or `doc_id`",
+            None,
+        ));
+    }
+    let id = doc_id
+        .map(|s| Uuid::parse_str(s.trim()))
+        .transpose()
+        .map_err(|_| McpError::invalid_params("doc_id must be a UUID", None))?;
+    let snap = load_snapshot(state, sc).await?;
+    snap.find_doc(path, id).cloned().ok_or_else(|| {
+        McpError::resource_not_found(
+            format!(
+                "no document matches in project '{project}' (use list_documents to see valid paths)",
+            ),
+            None,
+        )
+    })
+}
+
+/// 截断片段用于错误提示，避免把整段正文回显到错误里。
+fn preview_text(s: &str) -> String {
+    let one_line: String = s.chars().take(80).collect();
+    if one_line.chars().count() < s.chars().count() {
+        format!("{one_line}…")
+    } else {
+        one_line
+    }
+}
+
+/// 顺序应用局部替换：`old_text` 默认必须当前正文里唯一出现，
+/// `replace_all=true` 时允许出现多处并全部替换。
+fn apply_edits(content: &str, edits: &[TextEdit]) -> Result<(String, usize), McpError> {
+    let mut text = content.to_string();
+    let mut applied = 0usize;
+    for (i, e) in edits.iter().enumerate() {
+        if e.old_text.is_empty() {
+            return Err(McpError::invalid_params(
+                format!("edits[{i}].old_text must not be empty"),
+                None,
+            ));
+        }
+        let count = text.matches(&e.old_text).count();
+        if count == 0 {
+            return Err(McpError::invalid_params(
+                format!(
+                    "edits[{i}].old_text not found in the current content: {:?} (read the document again; earlier edits may have changed the text)",
+                    preview_text(&e.old_text)
+                ),
+                None,
+            ));
+        }
+        if count > 1 && !e.replace_all {
+            return Err(McpError::invalid_params(
+                format!(
+                    "edits[{i}].old_text matches {count} places; add more context to make it unique, or set replace_all=true"
+                ),
+                None,
+            ));
+        }
+        text = if e.replace_all {
+            text.replace(&e.old_text, &e.new_text)
+        } else {
+            text.replacen(&e.old_text, &e.new_text, 1)
+        };
+        applied += 1;
+    }
+    Ok((text, applied))
 }
 
 /// 从 Markdown 中提取相对图片/链接目标（附件候选）。
@@ -1629,12 +1875,45 @@ impl DocsServer {
         let doc = snap
             .find_doc(args.path.as_deref(), id)
             .filter(|d| visible.contains(&d.id))
-            .ok_or_else(|| {
-                McpError::resource_not_found(
+            .map(|d| (d.id, d.path.clone()));
+        // 分支上已删除的文档：历史仍在，成员可按 id / path 查到并回滚
+        let (doc_id, doc_path) = match doc {
+            Some(pair) => pair,
+            None if sc.with_unpublished => {
+                let row = if let Some(id) = id {
+                    doc_write::load_doc(&self.state.db, &sc.proj, id)
+                        .await
+                        .map_err(err)?
+                } else {
+                    let p = args
+                        .path
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .trim_start_matches("./");
+                    document::Entity::find()
+                        .filter(document::Column::ProjectId.eq(sc.proj.id))
+                        .filter(document::Column::Path.eq(p))
+                        .one(&self.state.db)
+                        .await
+                        .map_err(crate::error::AppError::from)
+                        .map_err(err)?
+                        .ok_or_else(|| {
+                            McpError::resource_not_found(
+                                format!("no document matches in project '{}'", args.project),
+                                None,
+                            )
+                        })?
+                };
+                (row.id, row.path)
+            }
+            None => {
+                return Err(McpError::resource_not_found(
                     format!("no document matches in project '{}'", args.project),
                     None,
-                )
-            })?;
+                ))
+            }
+        };
 
         let limit = args.limit.unwrap_or(20).clamp(1, 100);
         let offset = args.offset.unwrap_or(0).min(1000);
@@ -1642,8 +1921,8 @@ impl DocsServer {
             return to_result(&HistoryResult {
                 project: sc.proj.slug,
                 branch: sc.br.name,
-                document_id: doc.id.to_string(),
-                path: doc.path.clone(),
+                document_id: doc_id.to_string(),
+                path: doc_path,
                 count: 0,
                 items: vec![],
             });
@@ -1653,10 +1932,17 @@ impl DocsServer {
             .await
             .map_err(crate::error::AppError::from)
             .map_err(err)?;
+        // 当前 head 上的版本（已删除则为 None）
+        let current_vid = vcs::doc_state(&self.state.db, &graph, sc.br.head_commit_id, doc_id)
+            .await
+            .map_err(crate::error::AppError::from)
+            .map_err(err)?
+            .filter(|s| s.change_type != "deleted")
+            .and_then(|s| s.version_id);
         let chain = graph.chain(head);
         let pos: HashMap<Uuid, usize> = chain.iter().enumerate().map(|(i, id)| (*id, i)).collect();
         let cds = commit_doc::Entity::find()
-            .filter(commit_doc::Column::DocumentId.eq(doc.id))
+            .filter(commit_doc::Column::DocumentId.eq(doc_id))
             .filter(commit_doc::Column::CommitId.is_in(chain))
             .all(&self.state.db)
             .await
@@ -1723,7 +2009,7 @@ impl DocsServer {
                             .and_then(|v| sizes.get(&v).copied())
                             .unwrap_or(0) as i64,
                         version_id: cd.version_id.map(|v| v.to_string()),
-                        current: cd.version_id.is_some() && cd.version_id == doc.version_id,
+                        current: cd.version_id.is_some() && cd.version_id == current_vid,
                     },
                 )
             })
@@ -1740,8 +2026,8 @@ impl DocsServer {
         to_result(&HistoryResult {
             project: sc.proj.slug,
             branch: sc.br.name,
-            document_id: doc.id.to_string(),
-            path: doc.path.clone(),
+            document_id: doc_id.to_string(),
+            path: doc_path,
             count: total,
             items: page,
         })
@@ -1911,12 +2197,363 @@ impl DocsServer {
             missing,
         })
     }
+
+    /// Edit one document's content (creates a version + commit).
+    #[tool(
+        name = "save_document",
+        description = "Edit the content of one document. Requires an API token with scope=write and the Editor role on the project. Pass `content` to replace the whole body, or `edits` (array of {old_text, new_text, replace_all?}, applied in order) for targeted changes; `old_text` must occur exactly once unless replace_all=true. Every save creates a new version + commit: visible in get_history, diffable with get_diff, reversible with revert_document. Pass `base_version_id` (from read_document) for optimistic locking: if the document changed meanwhile the call fails instead of overwriting."
+    )]
+    async fn save_document(
+        &self,
+        Parameters(args): Parameters<SaveDocumentArgs>,
+        Extension(resolved): Extension<ResolvedCaller>,
+    ) -> Result<CallToolResult, McpError> {
+        let (sc, uid) = write_scope(
+            &self.state,
+            &args.project,
+            args.branch.as_deref(),
+            &resolved,
+        )
+        .await?;
+        let doc = target_doc(
+            &self.state,
+            &sc,
+            &args.project,
+            args.path.as_deref(),
+            args.doc_id.as_deref(),
+        )
+        .await?;
+        let base = args
+            .base_version_id
+            .as_deref()
+            .map(|s| Uuid::parse_str(s.trim()))
+            .transpose()
+            .map_err(|_| McpError::invalid_params("base_version_id must be a UUID", None))?;
+
+        let (new_content, applied_edits) = match (args.content.as_deref(), args.edits.as_deref()) {
+            (Some(_), Some(_)) => {
+                return Err(McpError::invalid_params(
+                    "provide either `content` or `edits`, not both",
+                    None,
+                ))
+            }
+            (None, None) => {
+                return Err(McpError::invalid_params(
+                    "provide `content` (full body) or `edits` (old_text/new_text list)",
+                    None,
+                ))
+            }
+            (Some(c), None) => (c.to_string(), None),
+            (None, Some(edits)) => {
+                if edits.is_empty() {
+                    return Err(McpError::invalid_params("`edits` must not be empty", None));
+                }
+                let (text, n) = apply_edits(&doc.content, edits)?;
+                (text, Some(n))
+            }
+        };
+
+        let out = doc_write::save(
+            &self.state,
+            &sc.proj,
+            &sc.br,
+            doc.id,
+            uid,
+            &new_content,
+            args.message.as_deref(),
+            base,
+        )
+        .await
+        .map_err(err)?;
+
+        to_result(&serde_json::json!({
+            "project": sc.proj.slug,
+            "branch": sc.br.name,
+            "id": doc.id.to_string(),
+            "path": doc.path,
+            "url": doc_url(&self.state, &sc.proj.slug, &doc.path, sc.with_unpublished),
+            "version_id": out.version_id.map(|v| v.to_string()),
+            "commit_id": out.commit_id.map(|v| v.to_string()),
+            "updated_at": out.updated_at.map(ts),
+            "unchanged": out.unchanged,
+            "applied_edits": applied_edits,
+            "total_lines": heading::line_count(&new_content).max(1),
+            "total_bytes": new_content.len(),
+        }))
+    }
+
+    /// Create a new document.
+    #[tool(
+        name = "create_document",
+        description = "Create a new Markdown document at `path` with the given `content`. Requires an API token with scope=write and the Editor role on the project. Fails if another live document already uses that path or file name. The creation is a commit, so it shows up in get_history."
+    )]
+    async fn create_document(
+        &self,
+        Parameters(args): Parameters<CreateDocumentArgs>,
+        Extension(resolved): Extension<ResolvedCaller>,
+    ) -> Result<CallToolResult, McpError> {
+        let (sc, uid) = write_scope(
+            &self.state,
+            &args.project,
+            args.branch.as_deref(),
+            &resolved,
+        )
+        .await?;
+        let out = doc_write::create(
+            &self.state,
+            &sc.proj,
+            &sc.br,
+            &args.path,
+            &args.content,
+            uid,
+            args.message.as_deref(),
+        )
+        .await
+        .map_err(err)?;
+
+        to_result(&serde_json::json!({
+            "project": sc.proj.slug,
+            "branch": sc.br.name,
+            "id": out.doc_id.to_string(),
+            "path": out.path,
+            "title": out.title,
+            "version_id": out.version_id.to_string(),
+            "commit_id": out.commit_id.to_string(),
+            "url": doc_url(&self.state, &sc.proj.slug, &out.path, sc.with_unpublished),
+        }))
+    }
+
+    /// Move / rename a document.
+    #[tool(
+        name = "move_document",
+        description = "Move or rename a document to `new_path`. Requires an API token with scope=write and the Editor role. The old path stays resolvable as an alias and the content keeps its history; relative attachments are relocated along with the document."
+    )]
+    async fn move_document(
+        &self,
+        Parameters(args): Parameters<MoveDocumentArgs>,
+        Extension(resolved): Extension<ResolvedCaller>,
+    ) -> Result<CallToolResult, McpError> {
+        let (sc, uid) = write_scope(
+            &self.state,
+            &args.project,
+            args.branch.as_deref(),
+            &resolved,
+        )
+        .await?;
+        let doc = target_doc(
+            &self.state,
+            &sc,
+            &args.project,
+            args.path.as_deref(),
+            args.doc_id.as_deref(),
+        )
+        .await?;
+        let out = doc_write::move_doc(
+            &self.state,
+            &sc.proj,
+            &sc.br,
+            doc.id,
+            &args.new_path,
+            uid,
+            args.message.as_deref(),
+        )
+        .await
+        .map_err(err)?;
+
+        to_result(&serde_json::json!({
+            "project": sc.proj.slug,
+            "branch": sc.br.name,
+            "id": doc.id.to_string(),
+            "old_path": doc.path,
+            "path": out.path,
+            "commit_id": out.commit_id.map(|v| v.to_string()),
+            "unchanged": out.unchanged,
+            "assets": out.assets,
+            "url": doc_url(&self.state, &sc.proj.slug, &out.path, sc.with_unpublished),
+        }))
+    }
+
+    /// Delete a document (history is kept, so it can be restored).
+    #[tool(
+        name = "delete_document",
+        description = "Delete a document from the branch (`delete` commit). Requires an API token with scope=write and the Editor role. History is kept: list revisions with get_history and restore one with revert_document (pass its doc_id/path)."
+    )]
+    async fn delete_document(
+        &self,
+        Parameters(args): Parameters<DeleteDocumentArgs>,
+        Extension(resolved): Extension<ResolvedCaller>,
+    ) -> Result<CallToolResult, McpError> {
+        let (sc, uid) = write_scope(
+            &self.state,
+            &args.project,
+            args.branch.as_deref(),
+            &resolved,
+        )
+        .await?;
+        let doc = target_doc(
+            &self.state,
+            &sc,
+            &args.project,
+            args.path.as_deref(),
+            args.doc_id.as_deref(),
+        )
+        .await?;
+        let out = doc_write::delete(
+            &self.state,
+            &sc.proj,
+            &sc.br,
+            doc.id,
+            uid,
+            args.message.as_deref(),
+        )
+        .await
+        .map_err(err)?;
+
+        to_result(&serde_json::json!({
+            "project": sc.proj.slug,
+            "branch": sc.br.name,
+            "id": doc.id.to_string(),
+            "path": out.path,
+            "commit_id": out.commit_id.to_string(),
+            "deleted": true,
+        }))
+    }
+
+    /// Roll a document back to a previous commit / version.
+    #[tool(
+        name = "revert_document",
+        description = "Roll a document back to the content of an earlier revision. Requires an API token with scope=write and the Editor role. Pass `commit_id` or `version_id` from get_history (or a version id from read_document). Creates a new `revert` commit instead of rewriting history, so the rollback itself is reversible too. Also restores documents that were deleted."
+    )]
+    async fn revert_document(
+        &self,
+        Parameters(args): Parameters<RevertDocumentArgs>,
+        Extension(resolved): Extension<ResolvedCaller>,
+    ) -> Result<CallToolResult, McpError> {
+        let (sc, uid) = write_scope(
+            &self.state,
+            &args.project,
+            args.branch.as_deref(),
+            &resolved,
+        )
+        .await?;
+
+        // 回滚允许恢复已删除（但仍在历史里）的文档，所以快照里找不到时回退到 documents 表
+        let (doc_id, doc_path) = match target_doc(
+            &self.state,
+            &sc,
+            &args.project,
+            args.path.as_deref(),
+            args.doc_id.as_deref(),
+        )
+        .await
+        {
+            Ok(d) => (d.id, d.path),
+            Err(first_err) => {
+                let row = if let Some(raw) = args.doc_id.as_deref() {
+                    let id = Uuid::parse_str(raw.trim())
+                        .map_err(|_| McpError::invalid_params("doc_id must be a UUID", None))?;
+                    doc_write::load_doc(&self.state.db, &sc.proj, id)
+                        .await
+                        .map_err(err)?
+                } else if let Some(p) = args.path.as_deref() {
+                    let p = p.trim().trim_start_matches("./");
+                    document::Entity::find()
+                        .filter(document::Column::ProjectId.eq(sc.proj.id))
+                        .filter(document::Column::Path.eq(p))
+                        .one(&self.state.db)
+                        .await
+                        .map_err(crate::error::AppError::from)
+                        .map_err(err)?
+                        .ok_or(first_err)?
+                } else {
+                    return Err(first_err);
+                };
+                (row.id, row.path)
+            }
+        };
+
+        let commit_id = args
+            .commit_id
+            .as_deref()
+            .map(|s| Uuid::parse_str(s.trim()))
+            .transpose()
+            .map_err(|_| McpError::invalid_params("commit_id must be a UUID", None))?;
+        let version_id = args
+            .version_id
+            .as_deref()
+            .map(|s| Uuid::parse_str(s.trim()))
+            .transpose()
+            .map_err(|_| McpError::invalid_params("version_id must be a UUID", None))?;
+        let source = match (commit_id, version_id) {
+            (Some(c), None) => c,
+            (None, Some(v)) => v,
+            (Some(_), Some(_)) => {
+                return Err(McpError::invalid_params(
+                    "provide either `commit_id` or `version_id`, not both",
+                    None,
+                ))
+            }
+            (None, None) => {
+                return Err(McpError::invalid_params(
+                    "provide `commit_id` or `version_id` (see get_history)",
+                    None,
+                ))
+            }
+        };
+
+        let restored = if let Some(cid) = commit_id {
+            doc_write::content_at_commit(&self.state.db, doc_id, cid)
+                .await
+                .map_err(err)?
+                .ok_or_else(|| {
+                    McpError::invalid_params(
+                        "revision not found for this document, or it was a deletion commit (use the commit before it)",
+                        None,
+                    )
+                })?
+        } else {
+            doc_write::content_at_version(&self.state.db, doc_id, source)
+                .await
+                .map_err(err)?
+                .ok_or_else(|| {
+                    McpError::invalid_params(
+                        format!("version {source} does not belong to this document"),
+                        None,
+                    )
+                })?
+        };
+
+        let out = doc_write::revert(
+            &self.state,
+            &sc.proj,
+            &sc.br,
+            doc_id,
+            uid,
+            &restored,
+            Some(source),
+            args.message.as_deref(),
+        )
+        .await
+        .map_err(err)?;
+
+        to_result(&serde_json::json!({
+            "project": sc.proj.slug,
+            "branch": sc.br.name,
+            "id": doc_id.to_string(),
+            "path": doc_path,
+            "url": doc_url(&self.state, &sc.proj.slug, &doc_path, sc.with_unpublished),
+            "version_id": out.version_id.map(|v| v.to_string()),
+            "commit_id": out.commit_id.map(|v| v.to_string()),
+            "restored_from": source.to_string(),
+            "unchanged": out.unchanged,
+        }))
+    }
 }
 
 /// `#[tool_handler]` fills in `get_info` / `list_tools` / `call_tool`.
 #[tool_handler(
     name = "mdocs",
-    instructions = "Read-only access to Markdown documentation. Start with `list_projects`, then `list_documents` to see the index, `search_documents` to find relevant material, `get_document_outline` + `read_document(section=...)` to read only the relevant part, and `get_link_graph` to explore how documents reference each other. Search hits and documents carry `url` + `anchor`; cite them in answers. Without credentials only public projects and published documents are visible; send an API token (Settings → API token) as `Authorization: Bearer <token>` to also reach the projects you are a member of, including their unpublished documents."
+    instructions = "Read and write Markdown documentation. Start with `list_projects`, then `list_documents` to see the index, `search_documents` to find relevant material, `get_document_outline` + `read_document(section=...)` to read only the relevant part, and `get_link_graph` to explore how documents reference each other. Search hits and documents carry `url` + `anchor`; cite them in answers. Without credentials only public projects and published documents are visible; send an API token (Settings → API token) as `Authorization: Bearer <token>` to also reach the projects you are a member of, including their unpublished documents. Writing (`save_document`, `create_document`, `move_document`, `delete_document`, `revert_document`) additionally requires a token with `scope=write` and the Editor role; every write creates a new version + commit, so `get_history` shows what changed, `get_diff` compares versions and `revert_document` rolls back."
 )]
 impl rmcp::ServerHandler for DocsServer {
     /// 统一入口：先鉴权并把结果放进请求扩展，再交给工具路由；无论成功失败都留审计。
@@ -1942,6 +2579,7 @@ impl rmcp::ServerHandler for DocsServer {
                             user_id: None,
                             token_prefix: None,
                             client_ip: client_ip(parts),
+                            token_scope: None,
                         },
                         tool,
                         project,
@@ -1977,6 +2615,7 @@ impl rmcp::ServerHandler for DocsServer {
                 user_id: None,
                 token_prefix: None,
                 client_ip: client_ip(parts),
+                token_scope: None,
             },
             "list_resources",
             None,
@@ -2089,6 +2728,7 @@ impl rmcp::ServerHandler for DocsServer {
                 user_id: None,
                 token_prefix: None,
                 client_ip: client_ip(parts),
+                token_scope: None,
             },
             "read_resource",
             project,

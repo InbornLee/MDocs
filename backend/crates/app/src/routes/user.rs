@@ -195,6 +195,8 @@ struct TokenDto {
     created_at: DateTime<Utc>,
     last_used_at: Option<DateTime<Utc>>,
     expires_at: Option<DateTime<Utc>>,
+    /// 权限范围：read（只读）/ write（可调用 MCP 写工具）
+    scope: String,
 }
 
 impl From<api_token::Model> for TokenDto {
@@ -206,6 +208,7 @@ impl From<api_token::Model> for TokenDto {
             created_at: m.created_at,
             last_used_at: m.last_used_at,
             expires_at: m.expires_at,
+            scope: m.scope,
         }
     }
 }
@@ -223,6 +226,8 @@ pub struct CreateTokenReq {
     pub name: Option<String>,
     /// 有效天数；不传或 <= 0 表示永不过期
     pub expires_in_days: Option<i64>,
+    /// 权限范围："read"（默认）/ "write"
+    pub scope: Option<String>,
 }
 
 async fn create_token(
@@ -240,11 +245,14 @@ async fn create_token(
         return Err(AppError::BadRequest("name too long".into()));
     }
 
-    let (token, model) = tokens::create(&state.db, cur.id, &name, req.expires_in_days).await?;
+    let scope = tokens::normalize_scope(req.scope.as_deref().unwrap_or(tokens::SCOPE_READ))?;
+    let (token, model) =
+        tokens::create(&state.db, cur.id, &name, req.expires_in_days, &scope).await?;
     Ok(Json(serde_json::json!({
         "id": model.id,
         "name": model.name,
         "token": token,
+        "scope": model.scope,
         "created_at": model.created_at,
         "expires_at": model.expires_at,
     })))

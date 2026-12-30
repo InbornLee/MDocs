@@ -20,6 +20,30 @@ const SECRET_BYTES: usize = 16;
 /// 页面上展示的随机部分长度
 const DISPLAY_CHARS: usize = 6;
 
+/// 只读 token：可用所有读工具 / 资源，不能调用写工具
+pub const SCOPE_READ: &str = "read";
+/// 读写 token：额外允许 MCP 写工具（编辑 / 新建 / 移动 / 删除 / 回滚）
+pub const SCOPE_WRITE: &str = "write";
+
+/// 归一化 scope：只接受 read / write，其它值报错
+pub fn normalize_scope(scope: &str) -> AppResult<String> {
+    match scope.trim().to_ascii_lowercase().as_str() {
+        "" | "read" | "readonly" | "read-only" => Ok(SCOPE_READ.to_string()),
+        "write" | "readwrite" | "read-write" => Ok(SCOPE_WRITE.to_string()),
+        other => Err(AppError::BadRequest(format!(
+            "invalid scope '{other}', expected 'read' or 'write'"
+        ))),
+    }
+}
+
+/// 已解析的 token 身份
+#[derive(Clone, Debug)]
+pub struct TokenAuth {
+    pub user_id: Uuid,
+    /// 见 [`SCOPE_READ`] / [`SCOPE_WRITE`]
+    pub scope: String,
+}
+
 fn hash(token: &str) -> String {
     vcs::sha256_hex(token)
 }
@@ -44,7 +68,9 @@ pub async fn create(
     user_id: Uuid,
     name: &str,
     expires_in_days: Option<i64>,
+    scope: &str,
 ) -> AppResult<(String, api_token::Model)> {
+    let scope = normalize_scope(scope)?;
     let mut buf = [0u8; SECRET_BYTES];
     rand::rng().fill_bytes(&mut buf);
     let secret: String = buf.iter().map(|b| format!("{b:02x}")).collect();
@@ -64,6 +90,7 @@ pub async fn create(
         created_at: Set(now),
         last_used_at: Set(None),
         expires_at: Set(expires_at),
+        scope: Set(scope),
     }
     .insert(db)
     .await?;
@@ -72,6 +99,14 @@ pub async fn create(
 
 /// 校验 token 并返回所属用户；顺带刷新 last_used_at（失败不影响鉴权）。
 pub async fn resolve(db: &sea_orm::DatabaseConnection, token: &str) -> AppResult<Option<Uuid>> {
+    Ok(resolve_auth(db, token).await?.map(|a| a.user_id))
+}
+
+/// 校验 token 并返回身份（含 scope）；顺带刷新 last_used_at（失败不影响鉴权）。
+pub async fn resolve_auth(
+    db: &sea_orm::DatabaseConnection,
+    token: &str,
+) -> AppResult<Option<TokenAuth>> {
     let token = token.trim();
     if token.is_empty() {
         return Ok(None);
@@ -84,7 +119,6 @@ pub async fn resolve(db: &sea_orm::DatabaseConnection, token: &str) -> AppResult
         return Ok(None);
     };
 
-    let user_id = row.user_id;
     // 过期 token 与不存在同样处理，但给出明确原因，方便客户端排查。
     if let Some(exp) = row.expires_at {
         if exp <= Utc::now() {
@@ -93,12 +127,14 @@ pub async fn resolve(db: &sea_orm::DatabaseConnection, token: &str) -> AppResult
             ));
         }
     }
+    let scope = row.scope.clone();
+    let user_id = row.user_id;
     let mut am: api_token::ActiveModel = row.into();
     am.last_used_at = Set(Some(Utc::now()));
     if let Err(e) = am.update(db).await {
         tracing::warn!("failed to touch api token last_used_at: {e}");
     }
-    Ok(Some(user_id))
+    Ok(Some(TokenAuth { user_id, scope }))
 }
 
 /// 某个用户的全部 token，最近创建的在前。

@@ -15,6 +15,8 @@ pub struct Model {
     pub last_used_at: Option<DateTimeUtc>,
     /// 过期时间；`None` 表示永不过期
     pub expires_at: Option<DateTimeUtc>,
+    /// 权限范围："read"（只读，默认）/ "write"（可写，MCP 写工具需要）
+    pub scope: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
